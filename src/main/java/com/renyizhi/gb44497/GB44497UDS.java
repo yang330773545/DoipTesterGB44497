@@ -12,6 +12,9 @@ import java.io.OutputStream;
 import java.util.Arrays;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.BlockingQueue;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -33,8 +36,12 @@ public abstract class GB44497UDS {
     private static final int RECEIVE_TIMEOUT_SECONDS = 1;
     private static final int DOIP_HEADER_SIZE = 8;
     private static final int TCP_DIAG_ACK_HEADER_SIZE = DOIP_HEADER_SIZE + 5;
+    private static final int EXPANSION_MODE_KEEPALIVE_INTERVAL_MS = 2000;
 
     private final BlockingQueue<byte[]> receiverDataQueue = new ArrayBlockingQueue<>(RECEIVER_QUEUE_CAPACITY);
+    private ScheduledExecutorService keepAliveExecutor;
+    private ScheduledFuture<?> keepAliveFuture;
+    private volatile boolean mainFlowBusy = false;
 
     /**
      * 模板方法: 按顺序执行完整的UDS流程
@@ -61,6 +68,7 @@ public abstract class GB44497UDS {
         sendUdsMessage(expansionMode);
         checkAndReceiveUDSMessage();
         logger.info("进入扩展模式成功");
+        startKeepAlive();
     }
 
     /**
@@ -93,12 +101,13 @@ public abstract class GB44497UDS {
      * 步骤七: 退出扩展诊断模式
      */
     public void exitExpansionMode() {
+        stopKeepAlive();
     }
 
     /**
-     * 发送UDS诊断消息
+     * 发送UDS诊断消息 (synchronized防止保活线程与主线程并发写入)
      */
-    protected void sendUdsMessage(byte[] udsData) throws IOException {
+    protected synchronized void sendUdsMessage(byte[] udsData) throws IOException {
         Message message = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, udsData);
         tcpOutputStream.write(message.getMessage());
     }
@@ -186,37 +195,42 @@ public abstract class GB44497UDS {
      * 接收UDS数据
      */
     protected TcpDiagnosticMessage checkAndReceiveUDSMessage() throws DoIpException, InterruptedException {
-        byte[] rawBytes = receiverDataQueue.poll(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
-        if (rawBytes == null) {
-            throw new DoIpException(DoIpErrorCode.UDS_RECEIVE_TIMEOUT, "等待UDS数据超时(1秒)");
-        }
-
+        mainFlowBusy = true;
         try {
-            byte[] ackBytes = new byte[TCP_DIAG_ACK_HEADER_SIZE];
-            System.arraycopy(rawBytes, 0, ackBytes, 0, ackBytes.length);
-            Message ackMessage = MessageFactory.getMessage(ackBytes);
-
-            if (ackMessage instanceof TcpDiagnosticMessagePosAck) {
-                byte[] diagBytes = new byte[rawBytes.length - TCP_DIAG_ACK_HEADER_SIZE];
-                System.arraycopy(rawBytes, TCP_DIAG_ACK_HEADER_SIZE, diagBytes, 0, diagBytes.length);
-                Message diagMessage = MessageFactory.getMessage(diagBytes);
-                if (diagMessage instanceof TcpDiagnosticMessage) {
-                    return (TcpDiagnosticMessage) diagMessage;
-                }
-                throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE,
-                        "收到非预期的UDS诊断消息类型: " + diagMessage.getClass().getSimpleName());
-            } else if (ackMessage instanceof TcpDiagnosticMessageNegAck) {
-                throw new DoIpException(DoIpErrorCode.UDS_NEGATIVE_RESPONSE, "收到UDS否定响应(DoIP层)");
-            } else if (ackMessage instanceof HeaderNegAck) {
-                throw new DoIpException(DoIpErrorCode.HEADER_FORMAT_ERROR, "收到DoIP头部否定响应");
-            } else {
-                throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE,
-                        "收到非预期的消息类型: " + ackMessage.getClass().getSimpleName());
+            byte[] rawBytes = receiverDataQueue.poll(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+            if (rawBytes == null) {
+                throw new DoIpException(DoIpErrorCode.UDS_RECEIVE_TIMEOUT, "等待UDS数据超时(1秒)");
             }
-        } catch (DoIpException e) {
-            throw e;
-        } catch (Exception e) {
-            throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE, "解析UDS响应数据失败", e);
+
+            try {
+                byte[] ackBytes = new byte[TCP_DIAG_ACK_HEADER_SIZE];
+                System.arraycopy(rawBytes, 0, ackBytes, 0, ackBytes.length);
+                Message ackMessage = MessageFactory.getMessage(ackBytes);
+
+                if (ackMessage instanceof TcpDiagnosticMessagePosAck) {
+                    byte[] diagBytes = new byte[rawBytes.length - TCP_DIAG_ACK_HEADER_SIZE];
+                    System.arraycopy(rawBytes, TCP_DIAG_ACK_HEADER_SIZE, diagBytes, 0, diagBytes.length);
+                    Message diagMessage = MessageFactory.getMessage(diagBytes);
+                    if (diagMessage instanceof TcpDiagnosticMessage) {
+                        return (TcpDiagnosticMessage) diagMessage;
+                    }
+                    throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE,
+                            "收到非预期的UDS诊断消息类型: " + diagMessage.getClass().getSimpleName());
+                } else if (ackMessage instanceof TcpDiagnosticMessageNegAck) {
+                    throw new DoIpException(DoIpErrorCode.UDS_NEGATIVE_RESPONSE, "收到UDS否定响应(DoIP层)");
+                } else if (ackMessage instanceof HeaderNegAck) {
+                    throw new DoIpException(DoIpErrorCode.HEADER_FORMAT_ERROR, "收到DoIP头部否定响应");
+                } else {
+                    throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE,
+                            "收到非预期的消息类型: " + ackMessage.getClass().getSimpleName());
+                }
+            } catch (DoIpException e) {
+                throw e;
+            } catch (Exception e) {
+                throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE, "解析UDS响应数据失败", e);
+            }
+        } finally {
+            mainFlowBusy = false;
         }
     }
 
@@ -225,5 +239,70 @@ public abstract class GB44497UDS {
      */
     BlockingQueue<byte[]> getReceiverDataQueue() {
         return receiverDataQueue;
+    }
+
+    /**
+     * 启动扩展诊断模式保活定时器
+     */
+    private void startKeepAlive() {
+        stopKeepAlive();
+        keepAliveExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "expansion-mode-keepalive");
+            t.setDaemon(true);
+            return t;
+        });
+        keepAliveFuture = keepAliveExecutor.scheduleAtFixedRate(() -> {
+            try {
+                byte[] keepAliveMsg = new byte[]{(byte) 0x10, (byte) 0x03};
+                synchronized (GB44497UDS.this) {
+                    sendUdsMessage(keepAliveMsg);
+                }
+                drainKeepAliveResponse();
+                logger.debug("扩展模式保活: 发送10 03并处理回复");
+            } catch (Exception e) {
+                logger.warn("扩展模式保活发送或接收失败", e);
+            }
+        }, EXPANSION_MODE_KEEPALIVE_INTERVAL_MS, EXPANSION_MODE_KEEPALIVE_INTERVAL_MS, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * 停止扩展诊断模式保活定时器
+     */
+    private void stopKeepAlive() {
+        if (keepAliveFuture != null) {
+            keepAliveFuture.cancel(false);
+            keepAliveFuture = null;
+        }
+        if (keepAliveExecutor != null) {
+            keepAliveExecutor.shutdownNow();
+            keepAliveExecutor = null;
+        }
+    }
+
+    /**
+     * 非阻塞消费保活回复，避免堆积在队列中干扰主流程
+     * 主流程占用期间不消费，避免误读主流程的响应
+     */
+    private void drainKeepAliveResponse() {
+        if (mainFlowBusy) {
+            return;
+        }
+        byte[] rawBytes = receiverDataQueue.poll();
+        if (rawBytes != null) {
+            try {
+                if (rawBytes.length >= TCP_DIAG_ACK_HEADER_SIZE) {
+                    byte[] ackBytes = new byte[TCP_DIAG_ACK_HEADER_SIZE];
+                    System.arraycopy(rawBytes, 0, ackBytes, 0, TCP_DIAG_ACK_HEADER_SIZE);
+                    Message ackMessage = MessageFactory.getMessage(ackBytes);
+                    if (ackMessage instanceof TcpDiagnosticMessagePosAck) {
+                        logger.debug("保活回复已消费: PosAck + UDS响应");
+                    } else {
+                        logger.warn("保活收到非预期回复: {}", ackMessage.getClass().getSimpleName());
+                    }
+                }
+            } catch (Exception e) {
+                logger.debug("保活回复解析异常(已忽略): {}", e.getMessage());
+            }
+        }
     }
 }

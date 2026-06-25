@@ -8,233 +8,224 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.Socket;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * GB44497 逻辑交互
+ * GB44497 协议交互主流程
  */
 public class GB44497 {
 
-    private final Logger logger = LoggerFactory.getLogger(GB44497.class);
+    private static final Logger logger = LoggerFactory.getLogger(GB44497.class);
+
+    private static final int UDP_BUFFER_SIZE = 1024;
+    private static final int BROADCAST_COUNT = 3;
+    private static final long BROADCAST_INTERVAL_MS = 50;
+    private static final long POST_BROADCAST_WAIT_MS = 500;
+    private static final String BROADCAST_ADDRESS = "255.255.255.255";
 
     private final GB44497UDS uds;
 
-    // UDP
     private final String udpLocalIp;
-    private final Integer udpLocalPort;
-    private DatagramSocket ds;
-    private Thread dsReceiverThread;
-    private boolean udpReceiverRunning = false;
+    private final int udpLocalPort;
+    private final String tcpServerIp;
+    private final int tcpServerPort;
 
-    // TCP
-    private final String tcpServeIp;
-    private final Integer tcpServePort;
+    private DatagramSocket udpSocket;
+    private Thread udpReceiverThread;
+    private volatile boolean udpReceiverRunning = false;
+
     private Socket tcpSocket;
-    private InputStream tcpInputStream;
-    private OutputStream tcpOutputStream;
-    private Thread tcpSocketReceiverThread;
-    private boolean tcpReceiverRunning = false;
+    private Thread tcpReceiverThread;
+    private volatile boolean tcpReceiverRunning = false;
 
-    // UDS 地址
-    private byte[] testerAddress = new byte[]{0x0F, (byte) 0x80};
-    private byte[] entityAddress;
-
-    // 车架号
-    private byte[] vin;
-
-    public GB44497(GB44497UDS uds, String udpLocalIp, Integer udpLocalPort, String tcpServeIp, Integer tcpServePort) {
+    public GB44497(GB44497UDS uds, String udpLocalIp, int udpLocalPort, String tcpServerIp, int tcpServerPort) {
         this.uds = uds;
         this.udpLocalIp = udpLocalIp;
         this.udpLocalPort = udpLocalPort;
-        this.tcpServeIp = tcpServeIp;
-        this.tcpServePort = tcpServePort;
+        this.tcpServerIp = tcpServerIp;
+        this.tcpServerPort = tcpServerPort;
     }
 
     /**
-     * 读取功能
-     * @throws IOException
-     * @throws InterruptedException
-     * @throws DoIpException 当DoIP协议处理出错时抛出
+     * 执行完整的GB44497诊断流程
      */
+    private static final byte[] DEFAULT_TESTER_ADDRESS = new byte[]{0x0F, (byte) 0x80};
+
     public final void read() throws IOException, InterruptedException, DoIpException {
         try {
-            this.vehicleDiscovered();
-            this.establishTcpConnection();
-            this.startUds();
+            vehicleDiscovery();
+            establishTcpConnection();
+            byte[] testerAddr = uds.sourceAddress != null ? uds.sourceAddress : DEFAULT_TESTER_ADDRESS;
+            uds.extractionComplete(testerAddr, uds.targetAddress, uds.vin, uds.tcpOutputStream);
         } finally {
-            this.clear();
+            cleanup();
         }
     }
 
     /**
-     * 步骤一 完成车辆发现  UPD交换 发现分为两种模式
-     *  模式一 Gateway(Server) 主动发送 Vehicle announcement message
-     *  模式二 Tester(Client)主动发送Vehicle ID request 接收 Gateway(Server) 发送 Vehicle announcement message的
+     * 步骤一: 车辆发现 (UDP)
+     *
+     * 模式一: Gateway主动发送VehicleAnnouncementMessage
+     * 模式二: Tester发送VehicleIdentificationRequest，接收Gateway的VehicleAnnouncementMessage
      */
-    private void vehicleDiscovered() throws IOException, InterruptedException, DoIpException {
+    private void vehicleDiscovery() throws IOException, InterruptedException, DoIpException {
         InetAddress localAddress = InetAddress.getByName(udpLocalIp);
-        ds = new DatagramSocket(udpLocalPort, localAddress);
+        udpSocket = new DatagramSocket(udpLocalPort, localAddress);
 
-        byte[] bytes = new byte[1024];
-        DatagramPacket datagramPacket = new DatagramPacket(bytes, bytes.length);
-
-        udpReceiverRunning = true;
-        dsReceiverThread = new Thread(() -> {
-            while (udpReceiverRunning) {
-                try {
-                    ds.receive(datagramPacket);
-                    int len = datagramPacket.getLength();
-                    byte[] dataBytes = new byte[len];
-                    System.arraycopy(datagramPacket.getData(), 0, dataBytes, 0, len);
-                    uds.receiverDataQueue.put(dataBytes);
-                } catch (Exception e) {
-                    logger.error("步骤一车辆发现-UPD-接收数据异常", e);
-                }
-            }
-        });
-        dsReceiverThread.setDaemon(true);
-        dsReceiverThread.start();
+        startUdpReceiver();
 
         Message vehicleIdentificationRequest = new UdpVehicleIdentificationRequest();
-        InetAddress address = InetAddress.getByName("255.255.255.255");
-        DatagramPacket dp = new DatagramPacket(vehicleIdentificationRequest.getMessage(), vehicleIdentificationRequest.getMessage().length, address, udpLocalPort);
-        ds.send(dp);
-        Thread.sleep(50);
-        ds.send(dp);
-        Thread.sleep(50);
-        ds.send(dp);
+        byte[] requestBytes = vehicleIdentificationRequest.getMessage();
+        InetAddress broadcastAddress = InetAddress.getByName(BROADCAST_ADDRESS);
+        DatagramPacket broadcastPacket = new DatagramPacket(requestBytes, requestBytes.length, broadcastAddress, udpLocalPort);
 
-        Thread.sleep(500);
-
-        ds.close();
-        if (dsReceiverThread != null && dsReceiverThread.isAlive()) {
-            dsReceiverThread.interrupt();
-            dsReceiverThread.join(1000);
+        for (int i = 0; i < BROADCAST_COUNT; i++) {
+            udpSocket.send(broadcastPacket);
+            if (i < BROADCAST_COUNT - 1) {
+                Thread.sleep(BROADCAST_INTERVAL_MS);
+            }
         }
 
-        List<byte[]> allDsReceiverData = new ArrayList<>();
-        uds.receiverDataQueue.drainTo(allDsReceiverData);
-        if (allDsReceiverData.isEmpty()) {
+        Thread.sleep(POST_BROADCAST_WAIT_MS);
+
+        udpSocket.close();
+        joinThread(udpReceiverThread);
+
+        List<byte[]> receivedData = new ArrayList<>();
+        uds.getReceiverDataQueue().drainTo(receivedData);
+
+        if (receivedData.isEmpty()) {
             throw new DoIpException(DoIpErrorCode.VEHICLE_DISCOVERY_FAILED, "没有收到车辆识别信息");
         }
-        for (byte[] bytes1 : allDsReceiverData) {
 
-            Message message = MessageFactory.getMessage(bytes1);
+        for (byte[] data : receivedData) {
+            Message message = MessageFactory.getMessage(data);
             if (message instanceof UdpVehicleAnnouncementMessage) {
-                UdpVehicleAnnouncementMessage udpVehicleAnnouncementMessage = (UdpVehicleAnnouncementMessage) message;
-                this.vin = udpVehicleAnnouncementMessage.getVin();
-                logger.info("收到车架号：{}.", ByteUtils.byteArrayToAsciiString(udpVehicleAnnouncementMessage.getVin()));
+                UdpVehicleAnnouncementMessage vam = (UdpVehicleAnnouncementMessage) message;
+                uds.vin = vam.getVin();
+                logger.info("收到车架号: {}", ByteUtils.byteArrayToAsciiString(vam.getVin()));
             }
-
         }
-
     }
 
     /**
-     * 步骤二 建立TCP连接
+     * 步骤二: 建立TCP连接并完成路由激活
      */
     private void establishTcpConnection() throws IOException, InterruptedException, DoIpException {
-        tcpSocket = new Socket(tcpServeIp, tcpServePort);
-        tcpInputStream = tcpSocket.getInputStream();
-        tcpOutputStream = tcpSocket.getOutputStream();
-        tcpReceiverRunning = true;
-        byte[] bytes = new byte[1024];
-        tcpSocketReceiverThread = new Thread(() -> {
-            while (tcpReceiverRunning) {
-                try {
-                    int len = tcpInputStream.read(bytes);
-                    if (len == -1) {
-                        break;
-                    }
-                    byte[] dataBytes = new byte[len];
-                    System.arraycopy(bytes, 0, dataBytes, 0, len);
-                    uds.receiverDataQueue.put(dataBytes);
-                } catch (Exception e) {
-                    logger.error("步骤二TCP接收数据异常", e);
-                }
-            }
-        });
-        tcpSocketReceiverThread.setDaemon(true);
-        tcpSocketReceiverThread.start();
+        tcpSocket = new Socket(tcpServerIp, tcpServerPort);
+        uds.tcpOutputStream = tcpSocket.getOutputStream();
 
-        Message tcpRoutingActivationRequest = new TCPRoutingActivationRequest(testerAddress, (byte)0, new byte[]{0x00, 0x00, 0x00, 0x00}, new byte[]{0x00, 0x00, 0x00, 0x00});
-        tcpOutputStream.write(tcpRoutingActivationRequest.getMessage());
+        startTcpReceiver();
 
-        byte[] messageBytes = uds.receiverDataQueue.poll(1, TimeUnit.SECONDS);
-        if (messageBytes == null) {
+        byte[] testerAddress = new byte[]{0x0F, (byte) 0x80};
+        byte[] reserved = new byte[]{0x00, 0x00, 0x00, 0x00};
+        byte[] oem = new byte[]{0x00, 0x00, 0x00, 0x00};
+        Message routingRequest = new TCPRoutingActivationRequest(testerAddress, (byte) 0, reserved, oem);
+        uds.tcpOutputStream.write(routingRequest.getMessage());
+
+        BlockingQueue<byte[]> queue = uds.getReceiverDataQueue();
+        byte[] responseBytes = queue.poll(1, TimeUnit.SECONDS);
+        if (responseBytes == null) {
             throw new DoIpException(DoIpErrorCode.TCP_CONNECTION_FAILED, "等待路由激活响应超时");
         }
-        Message message = MessageFactory.getMessage(messageBytes);
+
+        Message message = MessageFactory.getMessage(responseBytes);
         if (message instanceof TCPRoutingActivationResponse) {
-            TCPRoutingActivationResponse tcpRoutingActivationResponse = (TCPRoutingActivationResponse) message;
-            this.testerAddress = tcpRoutingActivationResponse.getTesterAddress();
-            this.entityAddress = tcpRoutingActivationResponse.getEntityAddress();
+            TCPRoutingActivationResponse response = (TCPRoutingActivationResponse) message;
+            uds.sourceAddress = response.getTesterAddress();
+            uds.targetAddress = response.getEntityAddress();
+            logger.info("路由激活成功, tester={}, entity={}",
+                    ByteUtils.bytesToHexString(uds.sourceAddress),
+                    ByteUtils.bytesToHexString(uds.targetAddress));
         } else {
             throw new DoIpException(DoIpErrorCode.ROUTING_ACTIVATION_FAILED,
                     "收到非预期的消息类型: " + message.getClass().getSimpleName());
         }
     }
 
-
-    /**
-     * 步骤三 完成GB44497UDS部分
-     */
-    public void startUds() throws IOException, InterruptedException, DoIpException {
-        uds.extractionComplete(testerAddress, entityAddress, vin, tcpOutputStream);
+    private void startUdpReceiver() {
+        udpReceiverRunning = true;
+        udpReceiverThread = new Thread(() -> {
+            byte[] buffer = new byte[UDP_BUFFER_SIZE];
+            DatagramPacket packet = new DatagramPacket(buffer, buffer.length);
+            while (udpReceiverRunning) {
+                try {
+                    udpSocket.receive(packet);
+                    byte[] data = new byte[packet.getLength()];
+                    System.arraycopy(packet.getData(), 0, data, 0, packet.getLength());
+                    uds.getReceiverDataQueue().put(data);
+                } catch (Exception e) {
+                    if (udpReceiverRunning) {
+                        logger.error("UDP接收数据异常", e);
+                    }
+                }
+            }
+        });
+        udpReceiverThread.setDaemon(true);
+        udpReceiverThread.start();
     }
 
-    /**
-     * 步骤四 清理
-     */
-    public final void clear() {
+    private void startTcpReceiver() {
+        tcpReceiverRunning = true;
+        tcpReceiverThread = new Thread(() -> {
+            byte[] buffer = new byte[UDP_BUFFER_SIZE];
+            try {
+                while (tcpReceiverRunning) {
+                    int len = tcpSocket.getInputStream().read(buffer);
+                    if (len == -1) {
+                        break;
+                    }
+                    byte[] data = new byte[len];
+                    System.arraycopy(buffer, 0, data, 0, len);
+                    uds.getReceiverDataQueue().put(data);
+                }
+            } catch (Exception e) {
+                if (tcpReceiverRunning) {
+                    logger.error("TCP接收数据异常", e);
+                }
+            }
+        });
+        tcpReceiverThread.setDaemon(true);
+        tcpReceiverThread.start();
+    }
+
+    private void cleanup() {
         udpReceiverRunning = false;
         tcpReceiverRunning = false;
 
-        if (dsReceiverThread != null && dsReceiverThread.isAlive()) {
-            dsReceiverThread.interrupt();
-            try {
-                dsReceiverThread.join(1000);
-            } catch (InterruptedException e) {
-                logger.warn("UDP接收线程中断超时", e);
-            }
-        }
+        joinThread(udpReceiverThread);
+        joinThread(tcpReceiverThread);
 
-        if (tcpSocketReceiverThread != null && tcpSocketReceiverThread.isAlive()) {
-            tcpSocketReceiverThread.interrupt();
-            try {
-                tcpSocketReceiverThread.join(1000);
-            } catch (InterruptedException e) {
-                logger.warn("TCP接收线程中断超时", e);
-            }
-        }
-
-        if (ds != null && !ds.isClosed()) {
-            ds.close();
+        if (udpSocket != null && !udpSocket.isClosed()) {
+            udpSocket.close();
         }
 
         try {
-            if (tcpOutputStream != null) {
-                tcpOutputStream.close();
-            }
-            if (tcpInputStream != null) {
-                tcpInputStream.close();
-            }
             if (tcpSocket != null && !tcpSocket.isClosed()) {
                 tcpSocket.close();
             }
         } catch (IOException e) {
-            logger.error("关闭TCP资源失败", e);
+            logger.error("关闭TCP连接失败", e);
         }
 
-        uds.receiverDataQueue.clear();
+        uds.getReceiverDataQueue().clear();
     }
 
+    private void joinThread(Thread thread) {
+        if (thread != null && thread.isAlive()) {
+            thread.interrupt();
+            try {
+                thread.join(1000);
+            } catch (InterruptedException e) {
+                logger.warn("线程中断超时: {}", thread.getName());
+            }
+        }
+    }
 }

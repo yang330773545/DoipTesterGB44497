@@ -61,7 +61,7 @@ public class MessageFactory {
                 String.format("%02X", version), ePayloadType);
 
         Message returnMessage = createMessage(ePayloadType);
-        returnMessage.genMessage(message);
+        returnMessage.decode(message);
         
         return returnMessage;
     }
@@ -84,17 +84,12 @@ public class MessageFactory {
      * 验证DoIP协议版本
      */
     private static byte validateVersion(byte versionByte) throws DoIpException {
-        switch (versionByte) {
-            case HeaderProtocolVersion.VERSION_RESERVE:
-            case HeaderProtocolVersion.VERSION_2010:
-            case HeaderProtocolVersion.VERSION_2012:
-            case HeaderProtocolVersion.VERSION_2019:
-            case HeaderProtocolVersion.VERSION_DEFAULT:
-                return versionByte;
-            default:
-                throw new DoIpException(DoIpErrorCode.UNSUPPORTED_VERSION,
-                        String.format("不支持的DoIP协议版本: 0x%s", String.format("%02X", versionByte)));
+        HeaderProtocolVersion version = HeaderProtocolVersion.fromValue(versionByte);
+        if (version == null) {
+            throw new DoIpException(DoIpErrorCode.UNSUPPORTED_VERSION,
+                    String.format("不支持的DoIP协议版本: 0x%02X", versionByte));
         }
+        return versionByte;
     }
 
     /**
@@ -110,7 +105,7 @@ public class MessageFactory {
      * 验证PayloadType是否合法
      */
     private static EHeaderPayloadType validatePayloadType(byte[] payloadType) throws DoIpException {
-        EHeaderPayloadType ePayloadType = EHeaderPayloadType.getEHeaderPayloadType(payloadType);
+        EHeaderPayloadType ePayloadType = EHeaderPayloadType.fromPayloadType(payloadType);
         if (ePayloadType == null) {
             throw new DoIpException(DoIpErrorCode.UNKNOWN_PAYLOAD_TYPE,
                     String.format("未知的DoIP PayloadType: [0x%02X, 0x%02X]", 

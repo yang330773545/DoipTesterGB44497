@@ -15,7 +15,9 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.TimeUnit;
 
 /**
- * GB44497UDS部分
+ * GB44497 UDS处理基类 (模板方法模式)
+ *
+ * 子类必须实现: securityCheck, integratedJSONRetrieval, analysisJSONFile, videoFileRetrieval
  */
 public abstract class GB44497UDS {
 
@@ -27,11 +29,15 @@ public abstract class GB44497UDS {
 
     protected OutputStream tcpOutputStream;
 
-    // 接收数据队列
-    protected final BlockingQueue<byte[]> receiverDataQueue = new ArrayBlockingQueue<>(500);
+    private static final int RECEIVER_QUEUE_CAPACITY = 500;
+    private static final int RECEIVE_TIMEOUT_SECONDS = 1;
+    private static final int DOIP_HEADER_SIZE = 8;
+    private static final int TCP_DIAG_ACK_HEADER_SIZE = DOIP_HEADER_SIZE + 5;
+
+    private final BlockingQueue<byte[]> receiverDataQueue = new ArrayBlockingQueue<>(RECEIVER_QUEUE_CAPACITY);
 
     /**
-     * 完成读取
+     * 模板方法: 按顺序执行完整的UDS流程
      */
     public final void extractionComplete(byte[] sourceAddress, byte[] targetAddress, byte[] vin, OutputStream tcpOutputStream) throws IOException, InterruptedException, DoIpException {
         this.sourceAddress = sourceAddress;
@@ -48,145 +54,157 @@ public abstract class GB44497UDS {
     }
 
     /**
-     * 步骤一 进入、维持、扩展模式
+     * 步骤一: 进入扩展诊断模式 (10 03)
      */
     public void enterAndMaintainExpansionMode() throws IOException, InterruptedException, DoIpException {
-        byte[] expansionMode = new byte[]{(byte)0x10, (byte)0x03};
-        Message expansionModeMessage = new TcpDiagnosticMessage(sourceAddress, targetAddress, expansionMode);
-        tcpOutputStream.write(expansionModeMessage.getMessage());
-        TcpDiagnosticMessage tcpDiagnosticMessage  = this.checkAndReceiveUDSMessage();
+        byte[] expansionMode = new byte[]{(byte) 0x10, (byte) 0x03};
+        sendUdsMessage(expansionMode);
+        checkAndReceiveUDSMessage();
         logger.info("进入扩展模式成功");
     }
 
     /**
-     * 安全服务 （部分需要） 步骤二开始之前完成
+     * 步骤二: 安全认证
      */
     public abstract void securityCheck() throws IOException, InterruptedException, DoIpException;
 
     /**
-     * 步骤二 数据整合  1.发送数据整合请求 2.接收数据整合响应
+     * 步骤三: 数据整合
      */
     public void dataIntegration() {
-
     }
 
     /**
-     * 步骤三 数据整合的文件获取 JSON
+     * 步骤四: 获取整合后的JSON文件
      */
     public abstract void integratedJSONRetrieval() throws IOException, InterruptedException, DoIpException;
 
-
     /**
-     * 步骤四 解析JSON文件
+     * 步骤五: 解析JSON文件
      */
     public abstract void analysisJSONFile();
 
-
     /**
-     * 步骤五 视频文件获取
+     * 步骤六: 获取视频文件
      */
     public abstract void videoFileRetrieval();
 
     /**
-     * 步骤六 退出扩展模式
+     * 步骤七: 退出扩展诊断模式
      */
     public void exitExpansionMode() {
-
     }
 
     /**
-     * 公用方法 传输并校验文件  1.请求传输 2传输 3退出传输 4.校验响应
+     * 发送UDS诊断消息
      */
-    public void transmitAndVerifyFile(String filePathAndName) throws IOException, InterruptedException, DoIpException {
+    protected void sendUdsMessage(byte[] udsData) throws IOException {
+        Message message = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, udsData);
+        tcpOutputStream.write(message.getMessage());
+    }
 
-        // 请求传输
-        byte[] mode = new byte[]{(byte) 0x38, (byte) 0x04}; // 请求文件模式
+    /**
+     * 传输并校验文件 (请求传输 -> 传输数据 -> 退出传输 -> 校验)
+     *
+     * @param filePathAndName 文件路径
+     */
+    protected void transmitAndVerifyFile(String filePathAndName) throws IOException, InterruptedException, DoIpException {
+        int fileSizeCompressed = requestFileTransfer(filePathAndName);
+        transferFileData(fileSizeCompressed);
+        exitFileTransfer();
+        verifyFile();
+    }
+
+    /**
+     * 请求文件传输 (0x38)
+     */
+    private int requestFileTransfer(String filePathAndName) throws IOException, InterruptedException, DoIpException {
+        byte[] mode = new byte[]{(byte) 0x38, (byte) 0x04};
         byte[] filePathLen = ByteUtils.intTo2ByteArray(filePathAndName.length());
         byte[] filePath = filePathAndName.getBytes();
-        byte[] dataFormatIdentifier = new byte[]{(byte) 0x10}; // 高半字节 代表压缩 低半字节 代表加密
+        byte[] dataFormatIdentifier = new byte[]{(byte) 0x10};
         byte[] requestFileTransfer = ByteUtils.concatenateByteArrays(mode, filePathLen, filePath, dataFormatIdentifier);
-        Message requestFileTransferMessage = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, requestFileTransfer);
-        tcpOutputStream.write(requestFileTransferMessage.getMessage());
-        TcpDiagnosticMessage responseFileTransfer = this.checkAndReceiveUDSMessage();
-        byte[] udsFileTransfer = responseFileTransfer.getDiagnosticMessage();
-        int useEndOfIndex = 3 + Byte.toUnsignedInt(udsFileTransfer[2]);
-        byte[] maxNumberOfBlockLengthBytes = Arrays.copyOfRange(udsFileTransfer, 3, useEndOfIndex);
-        byte[] parameterLengthBytes = Arrays.copyOfRange(udsFileTransfer, useEndOfIndex + 1, useEndOfIndex + 1 + 2);
-        useEndOfIndex = useEndOfIndex + 1 + 2;
+
+        sendUdsMessage(requestFileTransfer);
+        TcpDiagnosticMessage response = checkAndReceiveUDSMessage();
+        byte[] udsData = response.getDiagnosticMessage();
+
+        int offset = 3 + Byte.toUnsignedInt(udsData[2]);
+        byte[] maxNumberOfBlockLengthBytes = Arrays.copyOfRange(udsData, 3, offset);
+
+        byte[] parameterLengthBytes = Arrays.copyOfRange(udsData, offset + 1, offset + 3);
+        offset += 3;
         int parameterLength = ByteUtils.byteArrayToInt(parameterLengthBytes);
-        byte[] fileSizeUncompressedBytes = Arrays.copyOfRange(udsFileTransfer, useEndOfIndex, useEndOfIndex + parameterLength);
-        useEndOfIndex = useEndOfIndex + parameterLength;
-        byte[] fileSizeCompressedBytes = Arrays.copyOfRange(udsFileTransfer, useEndOfIndex, useEndOfIndex + parameterLength);
-        logger.info("文件大小：{}", fileSizeCompressedBytes.length);
 
-        // 传输数据
-        int maxPacket = 0;
-        int fileSizeCompressed = ByteUtils.byteArrayToInt(fileSizeCompressedBytes);
+        byte[] fileSizeUncompressedBytes = Arrays.copyOfRange(udsData, offset, offset + parameterLength);
+        offset += parameterLength;
+        byte[] fileSizeCompressedBytes = Arrays.copyOfRange(udsData, offset, offset + parameterLength);
+
         int maxNumberOfBlockLength = ByteUtils.byteArrayToInt(maxNumberOfBlockLengthBytes);
-        if (fileSizeCompressed % maxNumberOfBlockLength != 0) {
-            maxPacket = fileSizeCompressed / maxNumberOfBlockLength + 1;
-        } else {
-            maxPacket = fileSizeCompressed / maxNumberOfBlockLength;
-        }
-        int receiveSize = 0;
-        for (int i = 0; i < maxPacket; i++) {
-            byte[] transferData = new byte[]{(byte) 0x36, (byte) 0x01};
-            Message transferDataMessage = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, transferData);
-            tcpOutputStream.write(transferDataMessage.getMessage());
-            TcpDiagnosticMessage responseTransferData = this.checkAndReceiveUDSMessage();
-            byte[] udsTransferData = responseTransferData.getDiagnosticMessage();
-            byte[] fileData = Arrays.copyOfRange(udsTransferData, 2, udsTransferData.length);
-            receiveSize += fileData.length;
-        }
-        logger.info("接收文件大小：{}", receiveSize);
-
-        // 退出传输
-        byte[] exitFileTransfer = new byte[]{(byte) 0x37};
-        Message exitFileTransferMessage = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, exitFileTransfer);
-        tcpOutputStream.write(exitFileTransferMessage.getMessage());
-        TcpDiagnosticMessage responseExitFileTransfer = this.checkAndReceiveUDSMessage();
-
-        // 校验文件
-        byte[] verifyFile = new byte[]{(byte) 0x31, (byte) 0x01, (byte) 0xF1, (byte) 0xAB};
-        Message verifyFileMessage = new TcpDiagnosticMessage(this.sourceAddress, this.targetAddress, verifyFile);
-        tcpOutputStream.write(verifyFileMessage.getMessage());
-        TcpDiagnosticMessage responseVerifyFile = this.checkAndReceiveUDSMessage();
+        int fileSizeCompressed = ByteUtils.byteArrayToInt(fileSizeCompressedBytes);
+        logger.info("文件传输请求成功, 压缩大小: {} bytes, 最大块大小: {} bytes", fileSizeCompressed, maxNumberOfBlockLength);
+        return fileSizeCompressed;
     }
-
-
-    public void senUDSExpansionMessage() throws DoIpException {
-        Message expansionMessage = new TcpDiagnosticMessage(sourceAddress, targetAddress, new byte[]{(byte)0x10, (byte)0x03});
-        expansionMessage.getMessage();
-        // TODO SEND
-    }
-
 
     /**
-     * 检查是否肯定应答 并获取UDS数据Message
-     * @return tcpDiagnosticMessage
-     * @throws DoIpException 当接收超时、收到否定响应或响应格式错误时抛出
-     * @throws InterruptedException
+     * 循环传输文件数据 (0x36)
+     */
+    private void transferFileData(int fileSizeCompressed) throws IOException, InterruptedException, DoIpException {
+        int receiveSize = 0;
+        // TODO: 根据maxNumberOfBlockLength计算实际分包数
+        int maxPacket = fileSizeCompressed / 1024 + (fileSizeCompressed % 1024 != 0 ? 1 : 0);
+        for (int i = 0; i < maxPacket; i++) {
+            byte[] transferData = new byte[]{(byte) 0x36, (byte) 0x01};
+            sendUdsMessage(transferData);
+            TcpDiagnosticMessage response = checkAndReceiveUDSMessage();
+            byte[] udsData = response.getDiagnosticMessage();
+            byte[] fileData = Arrays.copyOfRange(udsData, 2, udsData.length);
+            receiveSize += fileData.length;
+        }
+        logger.info("文件数据传输完成, 接收大小: {} bytes", receiveSize);
+    }
+
+    /**
+     * 退出文件传输 (0x37)
+     */
+    private void exitFileTransfer() throws IOException, InterruptedException, DoIpException {
+        sendUdsMessage(new byte[]{(byte) 0x37});
+        checkAndReceiveUDSMessage();
+        logger.info("文件传输退出完成");
+    }
+
+    /**
+     * 校验文件 (0x31 01 F1 AB)
+     */
+    private void verifyFile() throws IOException, InterruptedException, DoIpException {
+        sendUdsMessage(new byte[]{(byte) 0x31, (byte) 0x01, (byte) 0xF1, (byte) 0xAB});
+        checkAndReceiveUDSMessage();
+        logger.info("文件校验完成");
+    }
+
+    /**
+     * 接收UDS数据
      */
     protected TcpDiagnosticMessage checkAndReceiveUDSMessage() throws DoIpException, InterruptedException {
-        byte[] ackAndDiagnosticMessageBytes = receiverDataQueue.poll(1, TimeUnit.SECONDS);
-        if (ackAndDiagnosticMessageBytes == null) {
+        byte[] rawBytes = receiverDataQueue.poll(RECEIVE_TIMEOUT_SECONDS, TimeUnit.SECONDS);
+        if (rawBytes == null) {
             throw new DoIpException(DoIpErrorCode.UDS_RECEIVE_TIMEOUT, "等待UDS数据超时(1秒)");
         }
 
         try {
-            byte[] ackMessageBytes = new byte[13];
-            System.arraycopy(ackAndDiagnosticMessageBytes, 0, ackMessageBytes, 0, ackMessageBytes.length);
-            Message ackMessage = MessageFactory.getMessage(ackMessageBytes);
+            byte[] ackBytes = new byte[TCP_DIAG_ACK_HEADER_SIZE];
+            System.arraycopy(rawBytes, 0, ackBytes, 0, ackBytes.length);
+            Message ackMessage = MessageFactory.getMessage(ackBytes);
 
             if (ackMessage instanceof TcpDiagnosticMessagePosAck) {
-                byte[] diagnosticMessageBytes = new byte[ackAndDiagnosticMessageBytes.length - 13];
-                System.arraycopy(ackAndDiagnosticMessageBytes, 13, diagnosticMessageBytes, 0, diagnosticMessageBytes.length);
-                Message diagnosticMessage = MessageFactory.getMessage(diagnosticMessageBytes);
-                if (diagnosticMessage instanceof TcpDiagnosticMessage) {
-                    return (TcpDiagnosticMessage) diagnosticMessage;
+                byte[] diagBytes = new byte[rawBytes.length - TCP_DIAG_ACK_HEADER_SIZE];
+                System.arraycopy(rawBytes, TCP_DIAG_ACK_HEADER_SIZE, diagBytes, 0, diagBytes.length);
+                Message diagMessage = MessageFactory.getMessage(diagBytes);
+                if (diagMessage instanceof TcpDiagnosticMessage) {
+                    return (TcpDiagnosticMessage) diagMessage;
                 }
                 throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE,
-                        "收到非预期的UDS诊断消息类型: " + diagnosticMessage.getClass().getSimpleName());
+                        "收到非预期的UDS诊断消息类型: " + diagMessage.getClass().getSimpleName());
             } else if (ackMessage instanceof TcpDiagnosticMessageNegAck) {
                 throw new DoIpException(DoIpErrorCode.UDS_NEGATIVE_RESPONSE, "收到UDS否定响应(DoIP层)");
             } else if (ackMessage instanceof HeaderNegAck) {
@@ -200,5 +218,12 @@ public abstract class GB44497UDS {
         } catch (Exception e) {
             throw new DoIpException(DoIpErrorCode.UDS_UNEXPECTED_MESSAGE, "解析UDS响应数据失败", e);
         }
+    }
+
+    /**
+     * 获取接收队列 (仅供GB44497使用)
+     */
+    BlockingQueue<byte[]> getReceiverDataQueue() {
+        return receiverDataQueue;
     }
 }

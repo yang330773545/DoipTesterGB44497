@@ -1,39 +1,40 @@
 package com.renyizhi.doip.message;
 
-import com.renyizhi.doip.message.header.HeaderPayloadType;
+import com.renyizhi.doip.message.header.EHeaderPayloadType;
 import com.renyizhi.doip.message.header.HeaderProtocolVersion;
 
 import java.util.Arrays;
 
 /**
- * @Author: 33077
- * @Date: 2025-11-25 08:58
- * @Deprecated: TYPE_UDP_VAM = 0x0004   0001 0002 0003的回复(回应对应目的端口) 或者车辆声明(目的端口13400)
+ * 车辆声明报文/车辆识别响应报文
+ *
+ * 作为 0x0001/0x0002/0x0003 的响应，或主动发送的车辆声明
  */
 public class UdpVehicleAnnouncementMessage extends Message {
 
-    private final byte[] headerPayloadType = HeaderPayloadType.TYPE_UDP_VAM;
+    private static final int VIN_LENGTH = 17;
+    private static final int LOGICAL_ADDRESS_LENGTH = 2;
+    private static final int EID_LENGTH = 6;
+    private static final int GID_LENGTH = 6;
+    private static final int TOTAL_PAYLOAD_LENGTH = VIN_LENGTH + LOGICAL_ADDRESS_LENGTH + EID_LENGTH + GID_LENGTH + 2;
 
-    // VIN 17字节
+    private final byte[] headerPayloadType = EHeaderPayloadType.TYPE_UDP_VAM.getHeaderPayloadType();
+
     private byte[] vin;
-    // 逻辑地址 2字节
     private byte[] logicalAddress;
-    // EID 6字节
     private byte[] eid;
-    // GID 6字节
     private byte[] gid;
-
-    // 额外操作 0x00无额外操作 0x01~0x0F保留 0x10需要路由激活以启动中央安全 0x11~0xFF可用于额外的特定OEM用途
     private byte furtherActionRequired;
-
-    // 表示车内的DoIP节点是否已经完成了VIN或GID的同步 0x00表示已完成VIN或GID的同步 0x01表示完成(至少一种) 0x01~0x0F保留 0x10未完成VIN或GID的同步 0x11~0xFF保留
     private byte syncStatus;
 
     public UdpVehicleAnnouncementMessage() {
     }
 
     public UdpVehicleAnnouncementMessage(byte[] vin, byte[] logicalAddress, byte[] eid, byte[] gid, byte furtherActionRequired, byte syncStatus) {
-        if (vin == null || vin.length != 17 || logicalAddress == null || logicalAddress.length != 2 || eid == null || eid.length != 6 || gid == null || gid.length != 6) {
+        if (vin == null || vin.length != VIN_LENGTH
+                || logicalAddress == null || logicalAddress.length != LOGICAL_ADDRESS_LENGTH
+                || eid == null || eid.length != EID_LENGTH
+                || gid == null || gid.length != GID_LENGTH) {
             throw new IllegalArgumentException("Invalid argument");
         }
         this.vin = vin;
@@ -44,49 +45,42 @@ public class UdpVehicleAnnouncementMessage extends Message {
         this.syncStatus = syncStatus;
     }
 
-    /**
-     * 解析DOIP协议数据帧Payload内容
-     *
-     * @param payload
-     */
     @Override
     public void parsePayload(byte[] payload) {
-        this.vin = Arrays.copyOfRange(payload, 0, 17);
-        this.logicalAddress = Arrays.copyOfRange(payload, 17, 19);
-        this.eid = Arrays.copyOfRange(payload, 19, 25);
-        this.gid = Arrays.copyOfRange(payload, 25, 31);
-        this.furtherActionRequired = payload[31];
-        this.syncStatus = payload[32];
+        int offset = 0;
+        this.vin = Arrays.copyOfRange(payload, offset, offset + VIN_LENGTH);
+        offset += VIN_LENGTH;
+        this.logicalAddress = Arrays.copyOfRange(payload, offset, offset + LOGICAL_ADDRESS_LENGTH);
+        offset += LOGICAL_ADDRESS_LENGTH;
+        this.eid = Arrays.copyOfRange(payload, offset, offset + EID_LENGTH);
+        offset += EID_LENGTH;
+        this.gid = Arrays.copyOfRange(payload, offset, offset + GID_LENGTH);
+        offset += GID_LENGTH;
+        this.furtherActionRequired = payload[offset++];
+        this.syncStatus = payload[offset];
     }
 
-    /**
-     * 获取DOIP协议数据帧
-     *
-     * @return
-     */
     @Override
     public byte[] getMessage() {
-        int length = 33;
-        byte[] payload = new byte[length];
-        System.arraycopy(vin, 0, payload, 0, 17);
-        System.arraycopy(logicalAddress, 0, payload, 17, 2);
-        System.arraycopy(eid, 0, payload, 19, 6);
-        System.arraycopy(gid, 0, payload, 25, 6);
-        payload[31] = furtherActionRequired;
-        payload[32] = syncStatus;
-        return super.genPayload(HeaderProtocolVersion.VERSION_2012, this.headerPayloadType, payload);
+        byte[] payload = new byte[TOTAL_PAYLOAD_LENGTH];
+        int offset = 0;
+        System.arraycopy(vin, 0, payload, offset, VIN_LENGTH);
+        offset += VIN_LENGTH;
+        System.arraycopy(logicalAddress, 0, payload, offset, LOGICAL_ADDRESS_LENGTH);
+        offset += LOGICAL_ADDRESS_LENGTH;
+        System.arraycopy(eid, 0, payload, offset, EID_LENGTH);
+        offset += EID_LENGTH;
+        System.arraycopy(gid, 0, payload, offset, GID_LENGTH);
+        offset += GID_LENGTH;
+        payload[offset++] = furtherActionRequired;
+        payload[offset] = syncStatus;
+        return super.encode(HeaderProtocolVersion.VERSION_2012.getValue(), this.headerPayloadType, payload);
     }
 
-    /**
-     * 获取DOIP协议报头PayloadType
-     *
-     * @return
-     */
     @Override
     public byte[] getHeaderPayloadType() {
         return this.headerPayloadType;
     }
-
 
     public byte[] getVin() {
         return vin;

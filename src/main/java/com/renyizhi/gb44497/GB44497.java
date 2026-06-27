@@ -95,6 +95,7 @@ public class GB44497 {
 
         Thread.sleep(POST_BROADCAST_WAIT_MS);
 
+        udpReceiverRunning = false;
         udpSocket.close();
         joinThread(udpReceiverThread);
 
@@ -165,6 +166,7 @@ public class GB44497 {
                     if (udpReceiverRunning) {
                         logger.error("UDP接收数据异常", e);
                     }
+                    break;
                 }
             }
         });

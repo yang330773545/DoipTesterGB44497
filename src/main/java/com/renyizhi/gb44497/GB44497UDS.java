@@ -26,22 +26,23 @@ public abstract class GB44497UDS {
 
     protected final Logger logger = LoggerFactory.getLogger(getClass());
 
-    protected byte[] sourceAddress;
-    protected byte[] targetAddress;
-    protected byte[] vin;
+    protected byte[] sourceAddress; // 源地址
+    protected byte[] targetAddress; // 目标地址
+    protected byte[] vin;   // 车架号
+    protected int dataIntegrationType; // 数据整合类型 UDS 31 服务 0时间戳事件数据整合 1时间段事件数据整合
 
-    protected OutputStream tcpOutputStream;
+    protected OutputStream tcpOutputStream; // TCP输出流 用来接收
 
-    private static final int RECEIVER_QUEUE_CAPACITY = 500;
-    private static final int RECEIVE_TIMEOUT_SECONDS = 1;
-    private static final int DOIP_HEADER_SIZE = 8;
-    private static final int TCP_DIAG_ACK_HEADER_SIZE = DOIP_HEADER_SIZE + 5;
-    private static final int EXPANSION_MODE_KEEPALIVE_INTERVAL_MS = 2000;
+    private static final int RECEIVER_QUEUE_CAPACITY = 500; // 接收队列容量
+    private static final int RECEIVE_TIMEOUT_SECONDS = 1; // 接收超时时间
+    private static final int DOIP_HEADER_SIZE = 8; // DOIP报文头长度
+    private static final int TCP_DIAG_ACK_HEADER_SIZE = DOIP_HEADER_SIZE + 5; // DOIP Diagnostic message ACK 长度
+    private static final int EXPANSION_MODE_KEEPALIVE_INTERVAL_MS = 2000; // 保活间隔 UDS 10 03
 
-    private final BlockingQueue<byte[]> receiverDataQueue = new ArrayBlockingQueue<>(RECEIVER_QUEUE_CAPACITY);
-    private ScheduledExecutorService keepAliveExecutor;
-    private ScheduledFuture<?> keepAliveFuture;
-    private volatile boolean mainFlowBusy = false;
+    private final BlockingQueue<byte[]> receiverDataQueue = new ArrayBlockingQueue<>(RECEIVER_QUEUE_CAPACITY); // 接收队列
+    private ScheduledExecutorService keepAliveExecutor; // 保活执行器
+    private ScheduledFuture<?> keepAliveFuture; // 保活任务
+    private volatile boolean mainFlowBusy = false; // 主流程是否繁忙 避免处理过程中保活数据干扰
 
     /**
      * 模板方法: 按顺序执行完整的UDS流程
@@ -79,7 +80,22 @@ public abstract class GB44497UDS {
     /**
      * 步骤三: 数据整合
      */
-    public void dataIntegration() {
+    public void dataIntegration() throws IOException, DoIpException, InterruptedException {
+        byte[] requestIntegratedJSON = null;
+        if (dataIntegrationType == 0) {
+            requestIntegratedJSON = new byte[]{
+                    (byte) 0x31, (byte) 0x01, (byte) 0xF1, (byte) 0xAA,
+                    (byte) 0x20, (byte) 0x25, (byte) 0x01, (byte) 0x01,
+                    (byte) 0x20, (byte) 0x25, (byte) 0x01, (byte) 0x01
+            };
+        } else if (dataIntegrationType == 1) {
+            requestIntegratedJSON = new byte[]{
+                (byte) 0x31, (byte) 0x01, (byte) 0xF1, (byte) 0xAC,
+                (byte) 0x01
+            };
+        }
+        sendUdsMessage(requestIntegratedJSON);
+        checkAndReceiveUDSMessage();
     }
 
     /**
@@ -192,7 +208,7 @@ public abstract class GB44497UDS {
     }
 
     /**
-     * 接收UDS数据
+     * 接收UDS数据  数据分为两段 一段为Diagnostic message ACK 一段为 Diagnostic message Reply
      */
     protected TcpDiagnosticMessage checkAndReceiveUDSMessage() throws DoIpException, InterruptedException {
         mainFlowBusy = true;

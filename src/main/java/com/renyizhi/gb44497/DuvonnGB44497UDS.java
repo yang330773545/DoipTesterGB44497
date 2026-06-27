@@ -38,14 +38,6 @@ public class DuvonnGB44497UDS extends GB44497UDS {
 
     @Override
     public void integratedJSONRetrieval() throws IOException, InterruptedException, DoIpException {
-        byte[] requestIntegratedJSON = new byte[]{
-                (byte) 0x31, (byte) 0x01, (byte) 0xF1, (byte) 0xAA,
-                (byte) 0x20, (byte) 0x25, (byte) 0x01, (byte) 0x01,
-                (byte) 0x20, (byte) 0x25, (byte) 0x01, (byte) 0x01
-        };
-        sendUdsMessage(requestIntegratedJSON);
-        checkAndReceiveUDSMessage();
-
         String fileName = ByteUtils.byteArrayToAsciiString(vin) + "_CN-DSSAD_TimeStamp_TypeII.JSON";
         transmitAndVerifyFile(fileName);
     }
